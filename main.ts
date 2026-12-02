@@ -1,4 +1,4 @@
-// Nonogram solver: two deterministic engines, no clock, no randomness.
+// Nonogram solver: three deterministic engines, no clock, no randomness.
 //
 // 1. Exact search: line solving by DP over block placements, propagation to
 //    a fixed point, then depth-first search with probing (every placement of
@@ -10,9 +10,15 @@
 //    re-placed with the placement minimising the exact new total cost (the
 //    per-cell column costs come from a forward-backward min-flips DP), and
 //    deterministic kicks (re-placing a rotating set of rows) run when the
-//    descent stalls. It is the only shot at the large random puzzles, where
-//    line solving alone leaves almost every cell unknown and exact search
-//    cannot finish inside any work budget.
+//    descent stalls.
+// 3. Annealing: simulated annealing over single-cell flips, costed by the
+//    sum over every row and column of min-flips, seeded from the puzzle's
+//    clues. It is the large puzzles' second stage: the descent stalls with
+//    a column cost around 400 on the 60-70 random grids (line solving
+//    leaves ~everything unknown there and probing moves ~nothing, so exact
+//    search cannot finish inside any work budget), and annealing is the
+//    only method found that keeps improving past that minimum. A grid is
+//    only trusted once an exact clue-by-clue verification passes.
 //
 // Small puzzles run the exact search first (it is instant there); large
 // puzzles run the local search first. A grid is only trusted once an exact
@@ -580,6 +586,100 @@ function lineMinFlips(line, clue) {
   return fwd[k * W + L];
 }
 
+// Fwd-only min-flips cost of a line (no backward pass): the value
+// lineMinFlips returns, at about half its work. Used by the annealing
+// search, which evaluates one line per candidate flip and never needs
+// the per-cell forced costs. Shares dpScratch; callers consume nothing
+// but the returned number.
+const fwdOnlyScratch = {
+  fwd: new Float64Array(0),
+  pref: new Int32Array(0),
+};
+function lineMinFlipsFwd(line, clue) {
+  const L = line.length;
+  const k = clue.length;
+  const W = L + 1;
+  if (fwdOnlyScratch.fwd.length < (k + 1) * W) {
+    fwdOnlyScratch.fwd = new Float64Array((k + 1) * W * 2);
+    fwdOnlyScratch.pref = new Int32Array((L + 1) * 2);
+  }
+  const { fwd, pref } = fwdOnlyScratch;
+  pref[0] = 0;
+  for (let i = 0; i < L; i++) pref[i + 1] = pref[i] + line[i];
+  fwd.fill(INF, 0, (k + 1) * W);
+  fwd[0] = 0;
+  for (let i = 1; i <= L; i++) fwd[i] = fwd[i - 1] + line[i - 1];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W;
+    const prev = (j - 1) * W;
+    for (let i = 1; i <= L; i++) {
+      let best = fwd[base + i - 1] + line[i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        let b;
+        if (j === 1) b = pref[s];
+        else b = s >= 1 ? fwd[prev + s - 1] + line[s - 1] : INF;
+        if (b < INF) best = Math.min(best, b + (len - (pref[i] - pref[s])));
+      }
+      fwd[base + i] = best;
+    }
+  }
+  return fwd[k * W + L];
+}
+
+// Forced costs of ONE cell of a line: { c0, c1 } are the line's min-flips
+// cost after setting cell i to 0 / 1 (other cells unchanged). Same values
+// lineCellCosts writes into its c0[i] / c1[i], but computed without the
+// O(k*L) full-array passes: the row descent only ever reads the one row
+// it is re-placing, so this is the same result at about half the work.
+function lineCellCostsAt(line, clue, i) {
+  const L = line.length;
+  const k = clue.length;
+  const cost = lineMinFlips(line, clue);
+  const { fwd, bwd, pref } = dpScratch;
+  const W = L + 1;
+  const W2 = L + 2;
+  const fillCost = (a, b) => (b - a) - (pref[b] - pref[a]);
+  let best0 = INF;
+  for (let j = 0; j <= k; j++) {
+    const a = fwd[j * W + i];
+    const b = bwd[j * W2 + i + 1];
+    if (a < INF && b < INF) best0 = Math.min(best0, a + b);
+  }
+  const c0 = best0 < INF ? best0 + line[i] : INF;
+  let c1 = INF;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    const prev = j * W;
+    const next = (j + 1) * W2;
+    const sMin = Math.max(0, i - len + 1);
+    const sMax = Math.min(i, L - len);
+    for (let s = sMin; s <= sMax; s++) {
+      const e = s + len;
+      let left;
+      if (j === 0) left = pref[s];
+      else {
+        if (s < 1) continue;
+        const a = fwd[prev + s - 1];
+        if (a >= INF) continue;
+        left = a + line[s - 1];
+      }
+      let right;
+      if (j === k - 1) right = pref[L] - pref[e];
+      else {
+        if (e >= L) continue;
+        const b = bwd[next + e + 1];
+        if (b >= INF) continue;
+        right = b + line[e];
+      }
+      const val = left + fillCost(s, e) + right;
+      if (val < c1) c1 = val;
+    }
+  }
+  return { c0, c1, cost };
+}
+
 // Per-cell costs of a line: c0[i] / c1[i] are the line's min-flips cost after
 // setting cell i to 0 / 1 (other cells unchanged). Written into dpScratch
 // c0/c1; callers consume them before the next call.
@@ -726,11 +826,11 @@ function rowDescend(p, g, maxSweeps, evals) {
       const c1 = new Float64Array(W);
       for (let x = 0; x < W; x++) {
         for (let yy = 0; yy < H; yy++) colLine[yy] = g[yy * W + x];
-        const cc = lineCellCosts(colLine, cols[x]);
-        const fcol = Math.min(cc.c0[y], cc.c1[y]);
+        const cc = lineCellCostsAt(colLine, cols[x], y);
+        const fcol = Math.min(cc.c0, cc.c1);
         const cur = g[y * W + x];
-        c0[x] = cur === 0 ? fcol : Math.min(cc.c0[y] - 1, cc.c1[y] + 1);
-        c1[x] = cur === 1 ? fcol : Math.min(cc.c1[y] - 1, cc.c0[y] + 1);
+        c0[x] = cur === 0 ? fcol : Math.min(cc.c0 - 1, cc.c1 + 1);
+        c1[x] = cur === 1 ? fcol : Math.min(cc.c1 - 1, cc.c0 + 1);
       }
       const { placement, cost } = bestRowPlacement(c0, c1, rows[y]);
       let curCost = 0;
@@ -794,6 +894,152 @@ function solveLocal(puzzle, maxKicks, evalCap) {
   return { grid: bestGrid, solved: false, evals: evals.used };
 }
 
+// ---------------------------------------------------------------------------
+// Annealing search for large puzzles (cell flips, min-flips total cost)
+// ---------------------------------------------------------------------------
+// Deterministic PRNG (mulberry32); the seed is a hash of the puzzle's clues,
+// so the same puzzle always draws the same stream and two runs agree byte
+// for byte. No clock, no Math.random.
+function puzzleSeed(puzzle) {
+  let h = 0x811c9dc5;
+  const mix = (n) => {
+    h ^= n + 0x9e3779b9;
+    h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+    h ^= h >>> 13;
+  };
+  mix(puzzle.width);
+  mix(puzzle.height);
+  for (const cl of puzzle.rows) for (const n of cl) mix(n);
+  for (const cl of puzzle.cols) for (const n of cl) mix(n);
+  return h >>> 0;
+}
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Total min-flips cost of a grid (rows + columns). Zero exactly when the
+// grid satisfies every clue.
+function totalCostOf(puzzle, grid) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rowLine = new Uint8Array(W);
+  const colLine = new Uint8Array(H);
+  let t = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) rowLine[x] = grid[y * W + x];
+    t += lineMinFlipsFwd(rowLine, rows[y]);
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) colLine[y] = grid[y * W + x];
+    t += lineMinFlipsFwd(colLine, cols[x]);
+  }
+  return t;
+}
+
+// Simulated annealing over single-cell flips. Cost = sum over all rows and
+// columns of min-flips. Starts from `start` (the descent minimum); each
+// step flips one cell, preferring cells in violated lines, and accepts by
+// Metropolis on a geometrically cooled temperature. Deterministic: a fixed
+// step budget and a seeded PRNG. Returns { grid, cost } for the best grid
+// seen (lowest total cost).
+function solveAnneal(puzzle, start, steps, seed) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rnd = mulberry32(seed);
+  const g = new Uint8Array(start);
+  const rowLine = new Uint8Array(W);
+  const colLine = new Uint8Array(H);
+  const rowCost = new Float64Array(H);
+  const colCost = new Float64Array(W);
+  const rowCostAt = (y) => {
+    for (let x = 0; x < W; x++) rowLine[x] = g[y * W + x];
+    return lineMinFlipsFwd(rowLine, rows[y]);
+  };
+  const colCostAt = (x) => {
+    for (let y = 0; y < H; y++) colLine[y] = g[y * W + x];
+    return lineMinFlipsFwd(colLine, cols[x]);
+  };
+  let C = 0;
+  for (let y = 0; y < H; y++) { rowCost[y] = rowCostAt(y); C += rowCost[y]; }
+  for (let x = 0; x < W; x++) { colCost[x] = colCostAt(x); C += colCost[x]; }
+  let best = C;
+  let bestGrid = g.slice();
+  if (C === 0) return { grid: g, cost: 0 };
+  const T0 = 0.7;
+  const T1 = 0.02;
+  // Geometric cooling by repeated multiplication (one Math.pow, not one
+  // per step) — the same schedule, deterministic and cheaper.
+  let T = T0;
+  const cool = Math.pow(T1 / T0, 1 / steps);
+  let violRows = [];
+  let violCols = [];
+  const rebuildViol = () => {
+    violRows = [];
+    violCols = [];
+    for (let y = 0; y < H; y++) if (rowCost[y] > 0) violRows.push(y);
+    for (let x = 0; x < W; x++) if (colCost[x] > 0) violCols.push(x);
+  };
+  rebuildViol();
+  for (let step = 0; step < steps; step++) {
+    if (step % 1000 === 0) rebuildViol();
+    let x, y;
+    if (violRows.length + violCols.length > 0 && rnd() < 0.9) {
+      if (rnd() < 0.5 && violCols.length > 0) {
+        x = violCols[(rnd() * violCols.length) | 0];
+        y = (rnd() * H) | 0;
+      } else if (violRows.length > 0) {
+        y = violRows[(rnd() * violRows.length) | 0];
+        x = (rnd() * W) | 0;
+      } else {
+        x = violCols[(rnd() * violCols.length) | 0];
+        y = (rnd() * H) | 0;
+      }
+    } else {
+      x = (rnd() * W) | 0;
+      y = (rnd() * H) | 0;
+    }
+    const idx = y * W + x;
+    const old = g[idx];
+    g[idx] = old ^ 1;
+    const nr = rowCostAt(y);
+    const nc = colCostAt(x);
+    const d = (nr + nc) - (rowCost[y] + colCost[x]);
+    if (d <= 0 || rnd() < Math.exp(-d / T)) {
+      rowCost[y] = nr;
+      colCost[x] = nc;
+      C += d;
+      if (C < best) {
+        best = C;
+        bestGrid = g.slice();
+        if (C === 0) return { grid: g, cost: 0 };
+      }
+    } else {
+      g[idx] = old;
+    }
+    T *= cool;
+  }
+  return { grid: bestGrid, cost: best };
+}
+
+// Large puzzles: exact search cannot finish them (line solving leaves
+// ~everything unknown and probing moves ~nothing), so the solver is a
+// row-descent to a strong local minimum followed by annealing over cell
+// flips, the only method found that keeps improving past the descent's
+// minimum. Deterministic work budgets; no clock.
+function solveLarge(puzzle) {
+  const desc = solveLocal(puzzle, 0, 100000);
+  if (desc.solved) return desc.grid;
+  const descCost = totalCostOf(puzzle, desc.grid);
+  const sa = solveAnneal(puzzle, desc.grid, 120000, puzzleSeed(puzzle));
+  if (sa.cost === 0 && verifyGrid(puzzle, sa.grid)) return sa.grid;
+  if (sa.cost < descCost) return sa.grid;
+  return desc.grid;
+}
+
 function verifyGrid(puzzle, grid) {
   const { width: W, height: H, rows, cols } = puzzle;
   const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -845,11 +1091,10 @@ for (const id of readdirSync(I).sort()) {
       grid = local.solved && verifyGrid(puzzle, local.grid) ? local.grid : exact.grid;
     }
   } else {
-    // Large: local search only, tightly budgeted (one descent plus one
-    // kick); exact search cannot finish these in any budget, so no fallback
-    // run is worth its wall time.
-    const local = solveLocal(puzzle, 1, 350);
-    grid = local.grid;
+    // Large: row-descent plus annealing (see solveLarge). Exact search
+    // cannot finish these in any budget, so no exact fallback is worth
+    // its wall time.
+    grid = solveLarge(puzzle);
   }
   const out = [];
   for (let y = 0; y < puzzle.height; y++) {
