@@ -848,7 +848,7 @@ for (const id of readdirSync(I).sort()) {
     // Large: local search only, tightly budgeted (one descent plus one
     // kick); exact search cannot finish these in any budget, so no fallback
     // run is worth its wall time.
-    const local = solveLocal(puzzle, 1, 550);
+    const local = solveLocal(puzzle, 1, 350);
     grid = local.grid;
   }
   const out = [];
